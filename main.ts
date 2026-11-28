@@ -5,8 +5,9 @@
 // Pipeline per image: decode to RGBA -> screen colour forms (palette by count,
 // by luminance, grey/RGB/RGBA with tRNS key) x filter choices (fixed, minsum,
 // pairs, per-row brute) scored by zlib-6 -> re-encode the winner with the
-// optimal-parse deflate below (hash-chain LZ77 + DP shortest path, dynamic
-// Huffman, 262144-byte blocks, 2 iterations).
+// optimal-parse deflate below (4-byte hash-chain LZ77, depth 1024, plus a
+// 3-byte hash giving cheap length-3 matches the 4-byte chain cannot see,
+// + DP shortest path, dynamic Huffman, 262144-byte blocks, 5 iterations).
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync, deflateSync, constants } from 'node:zlib';
@@ -586,9 +587,9 @@ function pngOfForm(width: number, height: number, form: Form, idat: Uint8Array):
 }
 
 // -------------------------------------------------------------------- deflate
-// Optimal-parse deflate (zopfli-style): hash-chain LZ77, DP shortest path,
-// dynamic Huffman, fixed blocks of 262144 bytes. Pure JS, no zlib: the
-// stream the output IDAT holds.
+// Optimal-parse deflate (zopfli-style): hash-chain LZ77 (depth 1024) plus a
+// 3-byte hash for length-3 matches, DP shortest path, dynamic Huffman, fixed
+// blocks of 262144 bytes. Pure JS, no zlib: the stream the output IDAT holds.
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
@@ -628,13 +629,17 @@ function hash4(data: Uint8Array, i: number): number {
   return (((((data[i] << 24) ^ (data[i + 1] << 16) ^ (data[i + 2] << 8) ^ data[i + 3]) * 2654435761) >>> 14) & 0x3ffff);
 }
 
+function hash3(data: Uint8Array, i: number): number {
+  return ((((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 2654435761) >>> 17) & 0x7fff;
+}
+
 interface Matches { len: Uint16Array; dist: Uint16Array; nlen: Uint16Array; ndist: Uint16Array }
 
 // The longest match at every position (and, among the first few nearest
 // candidates, the longest cheap one: a short match at distance 1 often beats
 // a longer one at distance 1281, and the DP needs both). Chain candidates are
 // newest-first, so among equal lengths the smallest distance wins.
-export function findMatches(data: Uint8Array, stride = 0, maxChain = 256): Matches {
+export function findMatches(data: Uint8Array, stride = 0, maxChain = 1024, useHash3 = true): Matches {
   const n = data.length;
   const len = new Uint16Array(n);
   const dist = new Uint16Array(n);
@@ -642,6 +647,8 @@ export function findMatches(data: Uint8Array, stride = 0, maxChain = 256): Match
   const ndist = new Uint16Array(n);
   const head = new Int32Array(262144).fill(-1);
   const prev = new Int32Array(n).fill(-1);
+  const head3 = useHash3 ? new Int32Array(32768).fill(-1) : null;
+  const prev3 = useHash3 ? new Int32Array(n).fill(-1) : null;
   const sDists: number[] = [];
   if (stride > 0) for (let d = stride; d <= 32768; d += stride) sDists.push(d);
   for (let i = 0; i < n; i++) {
@@ -676,6 +683,30 @@ export function findMatches(data: Uint8Array, stride = 0, maxChain = 256): Match
       }
       prev[i] = head[h];
       head[h] = i;
+    }
+    // 3-byte hash: a candidate sharing only the first 3 bytes gives a length-3
+    // match the 4-byte chain misses entirely. The nearest such match is cheap
+    // (small distance), so it serves as both the best match when nothing
+    // longer exists and the near match the DP can pick over a far long one.
+    if (useHash3 && head3 !== null && prev3 !== null && i + 2 < n) {
+      const h3 = hash3(data, i);
+      if (bestLen < 3 || nearLen < 3) {
+        let cand = head3[h3];
+        let walk = 0;
+        while (cand >= 0 && walk < 128) {
+          if (i - cand > 32768) break;
+          if (data[cand] === data[i] && data[cand + 1] === data[i + 1] && data[cand + 2] === data[i + 2]) {
+            const d = i - cand;
+            if (bestLen < 3) { bestLen = 3; bestDist = d; }
+            if (nearLen < 3) { nearLen = 3; nearDist = d; }
+            break;
+          }
+          cand = prev3[cand];
+          walk++;
+        }
+      }
+      prev3[i] = head3[h3];
+      head3[h3] = i;
     }
     if (maxLen >= 4 && bestLen < maxLen) {
       for (let k = 0; k < sDists.length; k++) {
@@ -1098,7 +1129,7 @@ function main(): void {
     const { rgba, width, height } = decoded;
     const winner = screen(rgba, width, height);
     const stride = width * winner.form.bpp + 1;
-    const idat = deflateOptimal(winner.data, { stride, blockSize: 262144, iterations: 2 });
+    const idat = deflateOptimal(winner.data, { stride, blockSize: 262144, iterations: 5 });
     const png = pngOfForm(width, height, winner.form, idat);
     mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
     writeFileSync(join(OUTPUT_DIR, id, 'image.png'), png);
