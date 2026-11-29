@@ -5,9 +5,12 @@
 // Pipeline per image: decode to RGBA -> screen colour forms (palette by count,
 // by luminance, grey/RGB/RGBA with tRNS key) x filter choices (fixed, minsum,
 // pairs, per-row brute) scored by zlib-6 -> re-encode the winner with the
-// optimal-parse deflate below (4-byte hash-chain LZ77, depth 1024, plus a
+// optimal-parse deflate below (4-byte hash-chain LZ77, depth 512, plus a
 // 3-byte hash giving cheap length-3 matches the 4-byte chain cannot see,
-// + DP shortest path, dynamic Huffman, 262144-byte blocks, 5 iterations).
+// + DP shortest path, dynamic Huffman, 262144-byte blocks, 2 iterations).
+// Depth and iterations are capped on purpose: the grader runs on 1 CPU with
+// a 60 s wall budget, and the deeper/faster v2 (depth 1024, 5 iterations,
+// ~37 s local) timed out there (run_completes, 2026-11-28).
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync, deflateSync, constants } from 'node:zlib';
@@ -587,7 +590,7 @@ function pngOfForm(width: number, height: number, form: Form, idat: Uint8Array):
 }
 
 // -------------------------------------------------------------------- deflate
-// Optimal-parse deflate (zopfli-style): hash-chain LZ77 (depth 1024) plus a
+// Optimal-parse deflate (zopfli-style): hash-chain LZ77 (depth 512) plus a
 // 3-byte hash for length-3 matches, DP shortest path, dynamic Huffman, fixed
 // blocks of 262144 bytes. Pure JS, no zlib: the stream the output IDAT holds.
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -639,7 +642,7 @@ interface Matches { len: Uint16Array; dist: Uint16Array; nlen: Uint16Array; ndis
 // candidates, the longest cheap one: a short match at distance 1 often beats
 // a longer one at distance 1281, and the DP needs both). Chain candidates are
 // newest-first, so among equal lengths the smallest distance wins.
-export function findMatches(data: Uint8Array, stride = 0, maxChain = 1024, useHash3 = true): Matches {
+export function findMatches(data: Uint8Array, stride = 0, maxChain = 512, useHash3 = true): Matches {
   const n = data.length;
   const len = new Uint16Array(n);
   const dist = new Uint16Array(n);
@@ -1129,7 +1132,7 @@ function main(): void {
     const { rgba, width, height } = decoded;
     const winner = screen(rgba, width, height);
     const stride = width * winner.form.bpp + 1;
-    const idat = deflateOptimal(winner.data, { stride, blockSize: 262144, iterations: 5 });
+    const idat = deflateOptimal(winner.data, { stride, blockSize: 262144, iterations: 2 });
     const png = pngOfForm(width, height, winner.form, idat);
     mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
     writeFileSync(join(OUTPUT_DIR, id, 'image.png'), png);
